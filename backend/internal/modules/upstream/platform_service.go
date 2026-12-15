@@ -1354,34 +1354,53 @@ func (s *PlatformService) fetchNewAPIMetrics(session Session, loginData map[stri
 	}, nil
 }
 
+func (s *PlatformService) fetchSub2APIMetricsFromUsage(baseURL string, options requestOptions) (*float64, error) {
+	endpoint := baseURL + "/api/v1/usage/stats?period=today&timezone=" + url.QueryEscape(bizclock.Name)
+	usage, err := s.httpClient.requestJSON(endpoint, options)
+	if err != nil {
+		return nil, err
+	}
+	cost := firstNumber(dataRecord(usage.Payload), []string{"total_actual_cost", "actual_cost"})
+	if cost == nil {
+		return nil, newRequestError(ErrorRequest, PlatformSub2API)
+	}
+	return cost, nil
+}
+
 func (s *PlatformService) fetchSub2APIMetrics(session Session) (Metrics, error) {
 	authOptions := requestOptions{AccessToken: session.AccessToken, TokenType: session.TokenType}
-	log.Printf("[sub2api-metrics] 开始拉取指标 base_url=%s", session.BaseURL)
 	me, err := s.httpClient.requestJSON(session.BaseURL+"/api/v1/auth/me", authOptions)
 	if err != nil {
-		log.Printf("[sub2api-metrics] /api/v1/auth/me 失败 base_url=%s err=%v", session.BaseURL, err)
 		return Metrics{}, err
 	}
 	stats, err := s.httpClient.requestJSON(session.BaseURL+"/api/v1/usage/dashboard/stats", authOptions)
+	var todayCost, lifetimeCost *float64
 	if err != nil {
-		log.Printf("[sub2api-metrics] /api/v1/usage/dashboard/stats 失败 base_url=%s err=%v", session.BaseURL, err)
-		return Metrics{}, err
+		if errorKey(err) == ErrorAuth {
+			return Metrics{}, err
+		}
+		reason := errorKey(err)
+		todayCost, err = s.fetchSub2APIMetricsFromUsage(session.BaseURL, authOptions)
+		log.Printf("[sub2api-metrics] usage fallback reason=%s success=%t", reason, err == nil)
+		if err != nil {
+			return Metrics{}, err
+		}
+	} else {
+		statsData := dataRecord(stats.Payload)
+		todayCost = firstNumber(statsData, []string{"today_actual_cost"})
+		lifetimeCost = firstNumber(statsData, []string{"total_actual_cost"})
 	}
 	groups, err := s.fetchSub2APIAvailableGroupsWithRates(session)
 	if err != nil {
-		log.Printf("[sub2api-metrics] 分组列表拉取失败 base_url=%s err=%v", session.BaseURL, err)
 		return Metrics{}, err
 	}
 
 	meData := dataRecord(me.Payload)
-	statsData := dataRecord(stats.Payload)
 	balance := firstNumber(meData, []string{"balance"})
 	totalRecharged := firstNumber(meData, []string{"total_recharged"})
-	if totalRecharged == nil || *totalRecharged == 0 {
-		if totalActualCost := firstNumber(statsData, []string{"total_actual_cost"}); totalActualCost != nil && balance != nil {
-			fallbackTotal := *totalActualCost + *balance
-			totalRecharged = &fallbackTotal
-		}
+	if (totalRecharged == nil || *totalRecharged == 0) && lifetimeCost != nil && balance != nil {
+		fallbackTotal := *lifetimeCost + *balance
+		totalRecharged = &fallbackTotal
 	}
 
 	firstGroup := defaultMetrics().Group
@@ -1390,7 +1409,7 @@ func (s *PlatformService) fetchSub2APIMetrics(session Session) (Metrics, error) 
 	}
 	return Metrics{
 		Balance:         metric(balance),
-		TodayConsume:    metric(firstNumber(statsData, []string{"today_actual_cost"})),
+		TodayConsume:    metric(todayCost),
 		HistoryRecharge: metric(totalRecharged),
 		Group:           firstGroup,
 		Groups:          groups,
