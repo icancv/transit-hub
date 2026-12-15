@@ -1,8 +1,6 @@
 package upstream
 
 import (
-	"encoding/json"
-	"fmt"
 	"log"
 	"math"
 	"net/http"
@@ -11,30 +9,24 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"transithub/backend/internal/shared/bizclock"
 )
-
-// jsonUnmarshalString 将 JSON 字符串解析到目标结构。
-func jsonUnmarshalString(s string, v any) error {
-	return json.Unmarshal([]byte(s), v)
-}
-
-// jsonMarshal 将值序列化为 JSON 字节。
-func jsonMarshal(v any) ([]byte, error) {
-	return json.Marshal(v)
-}
 
 const refreshSkewMS int64 = 60_000
 
 type PlatformService struct {
 	httpClient *HTTPClient
+	// refresher 保证同一个 refresh token 在进程内只兑换一次（见 sessionRefresher）。
+	refresher *sessionRefresher
 }
 
 func NewPlatformService(httpClient *HTTPClient) *PlatformService {
-	return &PlatformService{httpClient: httpClient}
+	return &PlatformService{httpClient: httpClient, refresher: newSessionRefresher()}
 }
 
-// newAPIAuthOptions supports both legacy cookie sessions and system access tokens.
-// New-Api-User is required by new-api for either authentication mechanism.
+// newAPIAuthOptions 同时兼容 new-api 的旧版 Cookie 会话与 Bearer 访问令牌（新版 JWT / PAT / 旧版系统访问令牌）。
+// 旧版 new-api 要求两种方式都携带 New-Api-User；新版已忽略该请求头，UserID 为空时不会发送。
 func newAPIAuthOptions(session Session) requestOptions {
 	return requestOptions{
 		Cookie:      session.Cookie,
@@ -91,6 +83,10 @@ func (s *PlatformService) Login(baseURL string, platform Platform, account strin
 		if err == nil {
 			return result, nil
 		}
+		// 自动识别平台时，new-api 已明确要求二次验证就说明平台识别成功，不要再用 sub2api 登录掩盖该提示。
+		if errorKey(err) == ErrorVerificationRequired {
+			return LoginResult{}, err
+		}
 		return s.loginSub2API(normalizedURL, account, password)
 	}
 }
@@ -127,8 +123,9 @@ func (s *PlatformService) LoginWithToken(baseURL string, platform Platform, acco
 	return LoginResult{Platform: PlatformSub2API, Session: session, Metrics: metrics}, nil
 }
 
-// LoginWithUserKey signs in to new-api with the system access token generated in
-// Personal Settings -> Security Settings. new-api also requires the matching user ID.
+// LoginWithUserKey 用 new-api 访问令牌登录上游站点：新版的个人访问令牌（PAT，nap_ 开头）或旧版
+// 「个人设置 -> 系统访问令牌」。用户 ID 可选：留空时通过 /api/user/self 自动识别；旧版系统访问令牌
+// 必须配合 New-Api-User，未填写用户 ID 时会返回 ErrorNewAPITokenRejected 提示补填。
 func (s *PlatformService) LoginWithUserKey(baseURL string, userID string, accessToken string) (LoginResult, error) {
 	normalizedURL, err := s.NormalizeURL(baseURL)
 	if err != nil {
@@ -136,7 +133,7 @@ func (s *PlatformService) LoginWithUserKey(baseURL string, userID string, access
 	}
 	userID = strings.TrimSpace(userID)
 	accessToken = strings.TrimSpace(accessToken)
-	if userID == "" || accessToken == "" {
+	if accessToken == "" {
 		return LoginResult{}, newRequestError(ErrorAuth, PlatformNewAPI)
 	}
 	session := Session{
@@ -146,6 +143,13 @@ func (s *PlatformService) LoginWithUserKey(baseURL string, userID string, access
 		AccessToken: accessToken,
 		TokenType:   "Bearer",
 	}
+	if session.UserID == "" {
+		discovered, err := s.discoverNewAPIUserID(session)
+		if err != nil {
+			return LoginResult{}, err
+		}
+		session.UserID = discovered
+	}
 	session.QuotaPerUnit = s.fetchNewAPIQuotaPerUnit(session)
 	metrics, err := s.fetchNewAPIMetrics(session, nil)
 	if err != nil {
@@ -154,13 +158,36 @@ func (s *PlatformService) LoginWithUserKey(baseURL string, userID string, access
 	return LoginResult{Platform: PlatformNewAPI, Session: session, Metrics: metrics}, nil
 }
 
+// RefreshSession 在 access token 临期时用 refresh 凭据换新；没有 refresh 凭据（旧版 new-api Cookie 会话、
+// 访问令牌、Admin Key）或尚未临期时原样返回。refresh token 每次刷新都会轮换，调用方必须持久化返回值。
 func (s *PlatformService) RefreshSession(session Session) (Session, error) {
-	if session.Platform == PlatformNewAPI {
+	if !sessionNeedsRefresh(session, time.Now().UnixMilli()) {
 		return session, nil
 	}
-	now := time.Now().UnixMilli()
-	if session.RefreshToken == "" || (session.ExpiresAt != nil && *session.ExpiresAt-now > refreshSkewMS) {
-		return session, nil
+	if s.refresher == nil {
+		return s.exchangeRefreshToken(session)
+	}
+	return s.refresher.refresh(session, func(candidate Session) bool {
+		return sessionNeedsRefresh(candidate, time.Now().UnixMilli())
+	}, s.exchangeRefreshToken)
+}
+
+// sessionNeedsRefresh 判断会话是否需要用 refresh 凭据换新：没有 refresh 凭据时永不刷新；
+// 否则在 access token 剩余有效期不足提前量、或过期时间未知时刷新。
+func sessionNeedsRefresh(session Session, nowMS int64) bool {
+	if strings.TrimSpace(session.RefreshToken) == "" {
+		return false
+	}
+	skew := refreshSkewMS
+	if session.Platform == PlatformNewAPI {
+		skew = newAPIRefreshSkewMS
+	}
+	return session.ExpiresAt == nil || *session.ExpiresAt-nowMS <= skew
+}
+
+func (s *PlatformService) exchangeRefreshToken(session Session) (Session, error) {
+	if session.Platform == PlatformNewAPI {
+		return s.refreshNewAPISession(session)
 	}
 	return s.refreshSub2APISession(session)
 }
@@ -215,8 +242,10 @@ func (s *PlatformService) LoginAdmin(baseURL string, platform Platform, account 
 }
 
 // LoginAdminWithKey validates a platform management key without converting it
-// into a refreshable login session. Sub2API uses x-api-key; new-api uses its
-// system access token together with New-Api-User.
+// into a refreshable login session. Sub2API uses x-api-key; new-api accepts a
+// personal access token (PAT) or a legacy system access token. The new-api user
+// ID is optional: when omitted it is discovered via /api/user/self, which only
+// works for PATs on current new-api (legacy tokens still require New-Api-User).
 func (s *PlatformService) LoginAdminWithKey(baseURL string, platform Platform, key string, userID string) (Session, error) {
 	normalizedURL, err := s.NormalizeURL(baseURL)
 	if err != nil {
@@ -224,7 +253,7 @@ func (s *PlatformService) LoginAdminWithKey(baseURL string, platform Platform, k
 	}
 	key = strings.TrimSpace(key)
 	userID = strings.TrimSpace(userID)
-	if key == "" || (platform == PlatformNewAPI && userID == "") {
+	if key == "" {
 		return Session{}, newRequestError(ErrorAuth, platform)
 	}
 
@@ -236,6 +265,13 @@ func (s *PlatformService) LoginAdminWithKey(baseURL string, platform Platform, k
 		session.AccessToken = key
 		session.TokenType = "Bearer"
 		session.UserID = userID
+		if session.UserID == "" {
+			discovered, err := s.discoverNewAPIUserID(session)
+			if err != nil {
+				return Session{}, err
+			}
+			session.UserID = discovered
+		}
 		session.QuotaPerUnit = s.fetchNewAPIQuotaPerUnit(session)
 	default:
 		return Session{}, newRequestError(ErrorAuth, platform)
@@ -394,8 +430,8 @@ func (s *PlatformService) FetchSub2APIGroupDailyStats(session Session, groups ..
 	if err := s.VerifySub2APIAdmin(session); err != nil {
 		return nil, err
 	}
-	today := time.Now().Format("2006-01-02")
-	statsURL := session.BaseURL + "/api/v1/admin/dashboard/groups?start_date=" + today + "&end_date=" + today
+	today := bizclock.Today()
+	statsURL := session.BaseURL + "/api/v1/admin/dashboard/groups?start_date=" + today + "&end_date=" + today + "&timezone=" + url.QueryEscape(bizclock.Name)
 	response, err := s.httpClient.requestJSON(statsURL, adminAuthOptions(session))
 	if err != nil {
 		return nil, err
@@ -424,7 +460,7 @@ func (s *PlatformService) FetchSub2APIAdminUsageStats(session Session, startDate
 	if session.Platform != PlatformSub2API || !session.IsAuthenticated() {
 		return 0, newRequestError(ErrorAuth, PlatformSub2API)
 	}
-	statsURL := session.BaseURL + "/api/v1/admin/usage/stats?start_date=" + startDate + "&end_date=" + endDate
+	statsURL := session.BaseURL + "/api/v1/admin/usage/stats?start_date=" + startDate + "&end_date=" + endDate + "&timezone=" + url.QueryEscape(bizclock.Name)
 	response, err := s.httpClient.requestJSON(statsURL, adminAuthOptions(session))
 	if err != nil {
 		return 0, err
@@ -837,7 +873,7 @@ func (s *PlatformService) fetchSub2APIKeyGroupDailyStats(session Session) ([]Gro
 	if len(keys) == 0 {
 		return nil, newRequestError(ErrorInvalidResponse, PlatformSub2API)
 	}
-	today := time.Now().Format("2006-01-02")
+	today := bizclock.Today()
 	totals := map[string]float64{}
 	for _, item := range keys {
 		keyID := firstNumber(item, []string{"id"})
@@ -849,7 +885,7 @@ func (s *PlatformService) fetchSub2APIKeyGroupDailyStats(session Session) ([]Gro
 		// key carries its group object from /keys, so summing every key's actual cost
 		// by group gives a group-level total even when the admin dashboard endpoint is
 		// unavailable for ordinary upstream tokens.
-		statsURL := session.BaseURL + "/api/v1/usage/stats?start_date=" + today + "&end_date=" + today + "&api_key_id=" + strconvInt(int64(*keyID)) + "&timezone=Asia%2FShanghai"
+		statsURL := session.BaseURL + "/api/v1/usage/stats?start_date=" + today + "&end_date=" + today + "&api_key_id=" + strconvInt(int64(*keyID)) + "&timezone=" + url.QueryEscape(bizclock.Name)
 		statsResponse, err := s.httpClient.requestJSON(statsURL, authOptions)
 		if err != nil {
 			return nil, err
@@ -895,25 +931,61 @@ func sub2APIGroupDailyCost(item any) float64 {
 	return *cost
 }
 
+// FetchNewAPIGroupDailyStats 统计「当前登录用户自己」今日在各分组的消费（/api/log/self/stat）。
+// 只适用于上游站点的普通用户会话（我在上游各分组花了多少）；本站（admin 工作区）的分组用量
+// 必须走 FetchAdminGroupDailyStats 的全站口径，否则只会统计到管理员本人的调用。
 func (s *PlatformService) FetchNewAPIGroupDailyStats(session Session, groups []GroupInfo) ([]GroupDailyStat, error) {
+	return s.fetchNewAPIGroupDailyStats(session, groups, newAPISelfLogStatPath)
+}
+
+// fetchNewAPIGroupDailyStats 按分组逐个查询 statPath 在今日窗口内的消费额度。
+// 整个循环共用同一个时间窗口，避免跨零点时不同分组落在不同的「今天」。
+func (s *PlatformService) fetchNewAPIGroupDailyStats(session Session, groups []GroupInfo, statPath string) ([]GroupDailyStat, error) {
 	if session.Platform != PlatformNewAPI || !session.IsAuthenticated() {
 		return nil, newRequestError(ErrorAuth, PlatformNewAPI)
 	}
-	cookieOptions := newAPIAuthOptions(session)
+	startTS, endTS := todayStart(), todayEnd()
 	stats := make([]GroupDailyStat, 0, len(groups))
 	for _, group := range groups {
 		name := strings.TrimSpace(group.Name)
 		if name == "" || name == defaultDisplay {
 			continue
 		}
-		statURL := session.BaseURL + "/api/log/self/stat?type=2&start_timestamp=" + strconvInt(todayStart()) + "&end_timestamp=" + strconvInt(todayEnd()) + "&group=" + url.QueryEscape(name)
-		payload, err := s.httpClient.requestJSON(statURL, cookieOptions)
+		amount, err := s.fetchNewAPIConsumeUSD(session, statPath, startTS, endTS, url.Values{"group": []string{name}})
 		if err != nil {
 			return nil, err
 		}
-		stats = append(stats, GroupDailyStat{GroupName: name, TodayActualCost: quotaToUSDValueWithUnit(firstNumber(dataRecord(payload.Payload), []string{"quota"}), session.QuotaPerUnit)})
+		stats = append(stats, GroupDailyStat{GroupName: name, TodayActualCost: amount})
 	}
 	return stats, nil
+}
+
+const (
+	// newAPISiteLogStatPath 是 new-api 管理员的全站日志统计接口（AdminAuth / PAT scope log:read），
+	// 汇总所有用户的消费，支持 group / channel / username 等过滤。本站营收与分组用量必须使用它。
+	newAPISiteLogStatPath = "/api/log/stat"
+	// newAPISelfLogStatPath 只统计当前登录用户自己的消费（new-api controller GetLogsSelfStat 固定按
+	// 当前用户名过滤）。适用于上游站点的普通用户会话，绝不能用来计算本站营收。
+	newAPISelfLogStatPath = "/api/log/self/stat"
+)
+
+// fetchNewAPIConsumeUSD 查询 new-api 日志统计接口在 [startTS, endTS] 内的消费额度（type=2），
+// 并按 quotaPerUnit 换算为美元口径额度。filters 为可选过滤条件（例如 group）。
+func (s *PlatformService) fetchNewAPIConsumeUSD(session Session, statPath string, startTS int64, endTS int64, filters url.Values) (float64, error) {
+	query := url.Values{}
+	query.Set("type", "2")
+	query.Set("start_timestamp", strconvInt(startTS))
+	query.Set("end_timestamp", strconvInt(endTS))
+	for key, values := range filters {
+		for _, value := range values {
+			query.Add(key, value)
+		}
+	}
+	response, err := s.httpClient.requestJSON(session.BaseURL+statPath+"?"+query.Encode(), newAPIAuthOptions(session))
+	if err != nil {
+		return 0, err
+	}
+	return quotaToUSDValueWithUnit(firstNumber(dataRecord(response.Payload), []string{"quota"}), session.QuotaPerUnit), nil
 }
 
 // FetchKeyUsageToday 按平台分发获取上游站点今天各 key 的消费统计。
@@ -984,7 +1056,7 @@ func (s *PlatformService) fetchSub2APIKeyUsageToday(session Session) ([]KeyUsage
 		return nil, nil
 	}
 
-	today := time.Now().Format("2006-01-02")
+	today := bizclock.Today()
 	const maxKeyConcurrency = 4
 	sem := make(chan struct{}, maxKeyConcurrency)
 	var wg sync.WaitGroup
@@ -999,7 +1071,7 @@ func (s *PlatformService) fetchSub2APIKeyUsageToday(session Session) ([]KeyUsage
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			statsURL := session.BaseURL + "/api/v1/usage/stats?start_date=" + today + "&end_date=" + today + "&api_key_id=" + record.id + "&timezone=Asia%2FShanghai"
+			statsURL := session.BaseURL + "/api/v1/usage/stats?start_date=" + today + "&end_date=" + today + "&api_key_id=" + record.id + "&timezone=" + url.QueryEscape(bizclock.Name)
 			response, err := s.httpClient.requestJSON(statsURL, authOptions)
 			if err != nil {
 				mu.Lock()
@@ -1144,6 +1216,12 @@ func (s *PlatformService) fetchNewAPIKeyUsageToday(session Session, _ []GroupInf
 	return stats, nil
 }
 
+// loginNewAPI 用账号密码登录 new-api，兼容两代鉴权：
+//   - 新版：响应 data 里有 access_token（15 分钟 JWT），refresh token 通过 HttpOnly Cookie 下发；
+//     面板接口只认 Authorization: Bearer，Cookie 会话已不再生效。
+//   - 旧版：Gin Session Cookie + New-Api-User（用户 ID 取自 data.id）。
+//
+// 开启二次验证的账号无法无人值守登录，返回 ErrorVerificationRequired，提示改用访问令牌。
 func (s *PlatformService) loginNewAPI(baseURL string, username string, password string) (LoginResult, error) {
 	response, err := s.httpClient.requestJSON(baseURL+"/api/user/login", requestOptions{
 		Method: http.MethodPost,
@@ -1158,16 +1236,26 @@ func (s *PlatformService) loginNewAPI(baseURL string, username string, password 
 		}
 	}
 	loginData := dataRecord(response.Payload)
-	userID := newAPIUserID(loginData)
-	session := Session{Platform: PlatformNewAPI, BaseURL: baseURL, Cookie: cookieHeader(response.Header), UserID: userID}
-	if strings.TrimSpace(session.Cookie) == "" {
-		return LoginResult{}, newRequestError(ErrorAuth, PlatformNewAPI)
+	if newAPILoginRequiresVerification(loginData) {
+		return LoginResult{}, newRequestError(ErrorVerificationRequired, PlatformNewAPI)
 	}
-	if strings.TrimSpace(session.UserID) == "" {
-		return LoginResult{}, newRequestError(ErrorAuth, PlatformNewAPI)
+
+	session, userData, isBearer := newAPIBearerSession(baseURL, response)
+	if isBearer {
+		if session.RefreshToken == "" {
+			// 没有 refresh cookie 时 15 分钟后就无法续期（常见于反向代理剥离了 Set-Cookie），直接报错比静默失效更好排查。
+			log.Printf("new-api login returned no refresh cookie base_url=%s", baseURL)
+			return LoginResult{}, newRequestError(ErrorAuth, PlatformNewAPI)
+		}
+	} else {
+		session = Session{Platform: PlatformNewAPI, BaseURL: baseURL, Cookie: cookieHeader(response.Header), UserID: newAPIUserID(loginData)}
+		userData = loginData
+		if strings.TrimSpace(session.Cookie) == "" || strings.TrimSpace(session.UserID) == "" {
+			return LoginResult{}, newRequestError(ErrorAuth, PlatformNewAPI)
+		}
 	}
 	session.QuotaPerUnit = s.fetchNewAPIQuotaPerUnit(session)
-	metrics, err := s.fetchNewAPIMetrics(session, loginData)
+	metrics, err := s.fetchNewAPIMetrics(session, userData)
 	if err != nil {
 		log.Printf("new-api metrics fetch failed base_url=%s err=%v", baseURL, err)
 		metrics = defaultMetrics()
@@ -1266,34 +1354,53 @@ func (s *PlatformService) fetchNewAPIMetrics(session Session, loginData map[stri
 	}, nil
 }
 
+func (s *PlatformService) fetchSub2APIMetricsFromUsage(baseURL string, options requestOptions) (*float64, error) {
+	endpoint := baseURL + "/api/v1/usage/stats?period=today&timezone=" + url.QueryEscape(bizclock.Name)
+	usage, err := s.httpClient.requestJSON(endpoint, options)
+	if err != nil {
+		return nil, err
+	}
+	cost := firstNumber(dataRecord(usage.Payload), []string{"total_actual_cost", "actual_cost"})
+	if cost == nil {
+		return nil, newRequestError(ErrorRequest, PlatformSub2API)
+	}
+	return cost, nil
+}
+
 func (s *PlatformService) fetchSub2APIMetrics(session Session) (Metrics, error) {
 	authOptions := requestOptions{AccessToken: session.AccessToken, TokenType: session.TokenType}
-	log.Printf("[sub2api-metrics] 开始拉取指标 base_url=%s", session.BaseURL)
 	me, err := s.httpClient.requestJSON(session.BaseURL+"/api/v1/auth/me", authOptions)
 	if err != nil {
-		log.Printf("[sub2api-metrics] /api/v1/auth/me 失败 base_url=%s err=%v", session.BaseURL, err)
 		return Metrics{}, err
 	}
 	stats, err := s.httpClient.requestJSON(session.BaseURL+"/api/v1/usage/dashboard/stats", authOptions)
+	var todayCost, lifetimeCost *float64
 	if err != nil {
-		log.Printf("[sub2api-metrics] /api/v1/usage/dashboard/stats 失败 base_url=%s err=%v", session.BaseURL, err)
-		return Metrics{}, err
+		if errorKey(err) == ErrorAuth {
+			return Metrics{}, err
+		}
+		reason := errorKey(err)
+		todayCost, err = s.fetchSub2APIMetricsFromUsage(session.BaseURL, authOptions)
+		log.Printf("[sub2api-metrics] usage fallback reason=%s success=%t", reason, err == nil)
+		if err != nil {
+			return Metrics{}, err
+		}
+	} else {
+		statsData := dataRecord(stats.Payload)
+		todayCost = firstNumber(statsData, []string{"today_actual_cost"})
+		lifetimeCost = firstNumber(statsData, []string{"total_actual_cost"})
 	}
 	groups, err := s.fetchSub2APIAvailableGroupsWithRates(session)
 	if err != nil {
-		log.Printf("[sub2api-metrics] 分组列表拉取失败 base_url=%s err=%v", session.BaseURL, err)
 		return Metrics{}, err
 	}
 
 	meData := dataRecord(me.Payload)
-	statsData := dataRecord(stats.Payload)
 	balance := firstNumber(meData, []string{"balance"})
 	totalRecharged := firstNumber(meData, []string{"total_recharged"})
-	if totalRecharged == nil || *totalRecharged == 0 {
-		if totalActualCost := firstNumber(statsData, []string{"total_actual_cost"}); totalActualCost != nil && balance != nil {
-			fallbackTotal := *totalActualCost + *balance
-			totalRecharged = &fallbackTotal
-		}
+	if (totalRecharged == nil || *totalRecharged == 0) && lifetimeCost != nil && balance != nil {
+		fallbackTotal := *lifetimeCost + *balance
+		totalRecharged = &fallbackTotal
 	}
 
 	firstGroup := defaultMetrics().Group
@@ -1302,7 +1409,7 @@ func (s *PlatformService) fetchSub2APIMetrics(session Session) (Metrics, error) 
 	}
 	return Metrics{
 		Balance:         metric(balance),
-		TodayConsume:    metric(firstNumber(statsData, []string{"today_actual_cost"})),
+		TodayConsume:    metric(todayCost),
 		HistoryRecharge: metric(totalRecharged),
 		Group:           firstGroup,
 		Groups:          groups,
@@ -1328,89 +1435,15 @@ func newAPIUserID(loginData map[string]any) string {
 	return ""
 }
 
+// todayStart / todayEnd 是当前业务日（北京时间）的起止 Unix 秒。
 func todayStart() int64 {
-	now := time.Now()
-	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-	return start.Unix()
+	start, _ := bizclock.DayBounds(time.Now())
+	return start
 }
 
 func todayEnd() int64 {
-	now := time.Now()
-	end := time.Date(now.Year(), now.Month(), now.Day(), 23, 59, 59, int(time.Second-time.Nanosecond), now.Location())
-	return end.Unix()
-}
-
-// ListSub2APIKeys 获取上游 Sub2API 站点的 API Key 列表。
-// 按创建时间倒序返回，最多 100 条。每条包含 ID、Key 值、名称、所属分组等信息。
-func (s *PlatformService) ListSub2APIKeys(session Session) ([]Sub2APIKeyItem, error) {
-	if session.Platform != PlatformSub2API || strings.TrimSpace(session.AccessToken) == "" {
-		return nil, newRequestError(ErrorAuth, PlatformSub2API)
-	}
-	response, err := s.httpClient.requestJSON(
-		session.BaseURL+"/api/v1/keys?page=1&page_size=100&sort_by=created_at&sort_order=desc",
-		requestOptions{
-			AccessToken: session.AccessToken,
-			TokenType:   session.TokenType,
-		},
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	items := dataArray(response.Payload)
-	keys := make([]Sub2APIKeyItem, 0, len(items))
-	for _, item := range items {
-		record, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		keyItem := Sub2APIKeyItem{
-			ID:   groupID2(record),
-			Name: safeString(record, "name"),
-		}
-		if k := firstString(record, []string{"key", "token", "api_key"}); k != nil {
-			keyItem.Key = *k
-		}
-		if s := firstString(record, []string{"status"}); s != nil {
-			keyItem.Status = *s
-		}
-		if gid := firstNumber(record, []string{"group_id"}); gid != nil {
-			keyItem.GroupID = strconv.FormatInt(int64(*gid), 10)
-		}
-		if group, ok := record["group"].(map[string]any); ok {
-			keyItem.GroupName = safeString(group, "name")
-		}
-		keys = append(keys, keyItem)
-	}
-	return keys, nil
-}
-
-// CreateSub2APIKey 在上游 Sub2API 站点创建一个 API Key。
-// name 为 key 名称，groupID 为关联分组的数字 ID。
-// 返回新建 key 的 ID（字符串）和 key 值；失败时返回 error。
-func (s *PlatformService) CreateSub2APIKey(session Session, name string, groupID int) (string, string, error) {
-	if session.Platform != PlatformSub2API || strings.TrimSpace(session.AccessToken) == "" {
-		return "", "", newRequestError(ErrorAuth, PlatformSub2API)
-	}
-	response, err := s.httpClient.requestJSON(session.BaseURL+"/api/v1/keys", requestOptions{
-		AccessToken: session.AccessToken,
-		TokenType:   session.TokenType,
-		Method:      http.MethodPost,
-		Body: map[string]any{
-			"name":     name,
-			"group_id": groupID,
-		},
-	})
-	if err != nil {
-		return "", "", err
-	}
-	data := dataRecord(response.Payload)
-	keyID := groupID2(data)
-	key := firstString(data, []string{"key", "token", "api_key", "apiKey"})
-	if key == nil || *key == "" {
-		return "", "", newRequestError(ErrorInvalidResponse, PlatformSub2API)
-	}
-	return keyID, *key, nil
+	_, end := bizclock.DayBounds(time.Now())
+	return end
 }
 
 // groupID2 从响应记录中提取 ID 并转为字符串，复用 groupID 的逻辑。
@@ -1424,49 +1457,6 @@ func groupID2(record map[string]any) string {
 	return ""
 }
 
-// CreateSub2APIAdminAccount 在 admin 站点通过 /api/v1/admin/accounts 创建转发账号。
-// payload 为完整的创建参数（platform、type、credentials、extra 等），由调用方组装。
-// 返回新建账号的 ID（字符串）；失败时返回 error。
-func (s *PlatformService) CreateSub2APIAdminAccount(session Session, payload map[string]any) (string, error) {
-	if session.Platform != PlatformSub2API || !session.IsAuthenticated() {
-		return "", newRequestError(ErrorAuth, PlatformSub2API)
-	}
-	options := adminAuthOptions(session)
-	options.Method = http.MethodPost
-	options.Body = payload
-	response, err := s.httpClient.requestJSON(session.BaseURL+"/api/v1/admin/accounts", options)
-	if err != nil {
-		return "", err
-	}
-	data := dataRecord(response.Payload)
-	accountID := groupID2(data)
-	return accountID, nil
-}
-
-// DeleteSub2APIKey 删除上游 Sub2API 站点的指定 API Key。
-func (s *PlatformService) DeleteSub2APIKey(session Session, keyID string) error {
-	if session.Platform != PlatformSub2API || strings.TrimSpace(session.AccessToken) == "" {
-		return newRequestError(ErrorAuth, PlatformSub2API)
-	}
-	_, err := s.httpClient.requestJSON(session.BaseURL+"/api/v1/keys/"+keyID, requestOptions{
-		AccessToken: session.AccessToken,
-		TokenType:   session.TokenType,
-		Method:      http.MethodDelete,
-	})
-	return err
-}
-
-// DeleteSub2APIAdminAccount 删除 admin 站点的指定转发账号。
-func (s *PlatformService) DeleteSub2APIAdminAccount(session Session, accountID string) error {
-	if session.Platform != PlatformSub2API || !session.IsAuthenticated() {
-		return newRequestError(ErrorAuth, PlatformSub2API)
-	}
-	options := adminAuthOptions(session)
-	options.Method = http.MethodDelete
-	_, err := s.httpClient.requestJSON(session.BaseURL+"/api/v1/admin/accounts/"+accountID, options)
-	return err
-}
-
 // FetchAdminUsageStats 平台中性的管理员今日消费查询。
 // sub2api 返回 actual_cost，new-api 返回 quota 并按 quotaPerUnit 换算为 USD。
 func (s *PlatformService) FetchAdminUsageStats(session Session, startDate, endDate string) (float64, error) {
@@ -1478,30 +1468,32 @@ func (s *PlatformService) FetchAdminUsageStats(session Session, startDate, endDa
 	}
 }
 
-// fetchNewAPIAdminUsageStats 调用 new-api /api/log/self/stat 获取指定日期范围内的总消费 quota。
+// fetchNewAPIAdminUsageStats 调用 new-api 管理员全站统计接口 /api/log/stat，获取指定日期范围内
+// 本站所有用户的消费额度（即本站营收）。旧实现误用 /api/log/self/stat，只统计到管理员本人的调用。
+// 日期边界按业务时区（北京时间）切分，与仪表盘「今日」的口径保持一致。
 func (s *PlatformService) fetchNewAPIAdminUsageStats(session Session, startDate, endDate string) (float64, error) {
 	if !session.IsAuthenticated() {
 		return 0, newRequestError(ErrorAuth, PlatformNewAPI)
 	}
-	start, err := time.Parse("2006-01-02", startDate)
+	startTS, endTS, err := localDateRangeUnix(startDate, endDate, bizclock.Location())
 	if err != nil {
 		return 0, err
 	}
-	end, err := time.Parse("2006-01-02", endDate)
+	return s.fetchNewAPIConsumeUSD(session, newAPISiteLogStatPath, startTS, endTS, nil)
+}
+
+// localDateRangeUnix 把 YYYY-MM-DD 日期区间换算为 [起始日 00:00:00, 结束日 23:59:59] 的 Unix 秒，
+// 日期边界按 loc 时区计算。旧实现用 time.Parse（固定 UTC），在北京时间下窗口整体偏移 8 小时。
+func localDateRangeUnix(startDate string, endDate string, loc *time.Location) (int64, int64, error) {
+	start, err := time.ParseInLocation("2006-01-02", strings.TrimSpace(startDate), loc)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	startTS := start.Unix()
-	endTS := time.Date(end.Year(), end.Month(), end.Day(), 23, 59, 59, 0, end.Location()).Unix()
-	statURL := session.BaseURL + "/api/log/self/stat?type=2&start_timestamp=" + strconvInt(startTS) + "&end_timestamp=" + strconvInt(endTS)
-	cookieOptions := newAPIAuthOptions(session)
-	response, err := s.httpClient.requestJSON(statURL, cookieOptions)
+	end, err := time.ParseInLocation("2006-01-02", strings.TrimSpace(endDate), loc)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	data := dataRecord(response.Payload)
-	quota := firstNumber(data, []string{"quota"})
-	return quotaToUSDValueWithUnit(quota, session.QuotaPerUnit), nil
+	return start.Unix(), end.AddDate(0, 0, 1).Unix() - 1, nil
 }
 
 // FetchAdminSiteBalanceFiltered 平台中性的站点用户总余额统计。
@@ -1657,12 +1649,13 @@ func (s *PlatformService) fetchNewAPIAdminGroups(session Session) ([]GroupInfo, 
 	return newAPIGroups(groupsPayload.Payload, pricingPayload.Payload), nil
 }
 
-// FetchAdminGroupDailyStats 平台中性的分组今日用量统计。
-// sub2api 复用 FetchSub2APIGroupDailyStats 的多级降级策略，new-api 复用 FetchNewAPIGroupDailyStats 的逐组查询。
+// FetchAdminGroupDailyStats 平台中性的本站（admin 工作区）分组今日用量统计。
+// sub2api 复用 FetchSub2APIGroupDailyStats 的多级降级策略；new-api 使用管理员全站统计接口逐组查询
+// （不能复用上游口径的 FetchNewAPIGroupDailyStats，它只统计当前登录用户自己）。
 func (s *PlatformService) FetchAdminGroupDailyStats(session Session, groups []GroupInfo) ([]GroupDailyStat, error) {
 	switch session.Platform {
 	case PlatformNewAPI:
-		return s.FetchNewAPIGroupDailyStats(session, groups)
+		return s.fetchNewAPIGroupDailyStats(session, groups, newAPISiteLogStatPath)
 	default:
 		return s.FetchSub2APIGroupDailyStats(session, groups)
 	}
@@ -1765,532 +1758,12 @@ func strconvInt(value int64) string {
 	return strconv.FormatInt(value, 10)
 }
 
-// CreateNewAPIToken 在上游 new-api 站点创建 Token，回查 Token ID，获取完整 Key。
-// new-api 创建 token 不返回 ID 和完整 key，因此：
-//  1. 使用唯一 name 创建 token；
-//  2. 按 name 搜索回查 token ID；
-//  3. 调用 /api/token/:id/key 获取完整 key。
-func (s *PlatformService) CreateNewAPIToken(session Session, name string, group string) (string, string, error) {
-	if session.Platform != PlatformNewAPI {
-		return "", "", newRequestError(ErrorAuth, PlatformNewAPI)
-	}
-
-	// 步骤 1：创建 token
-	_, err := s.httpClient.requestJSON(session.BaseURL+"/api/token/", requestOptions{
-		Cookie:      session.Cookie,
-		UserID:      session.UserID,
-		AccessToken: session.AccessToken,
-		TokenType:   session.TokenType,
-		Method:      http.MethodPost,
-		Body: map[string]any{
-			"name":                 name,
-			"remain_quota":         0,
-			"unlimited_quota":      true,
-			"expired_time":         -1,
-			"model_limits_enabled": false,
-			"model_limits":         "",
-			"allow_ips":            "",
-			"group":                group,
-			"cross_group_retry":    false,
-		},
-	})
-	if err != nil {
-		return "", "", err
-	}
-
-	// 步骤 2：按 name 搜索回查 token ID
-	tokenID, err := s.searchNewAPITokenByName(session, name)
-	if err != nil {
-		return "", "", err
-	}
-
-	// 步骤 3：获取完整 key
-	fullKey, err := s.FetchNewAPITokenKey(session, tokenID)
-	if err != nil {
-		return "", "", err
-	}
-
-	return tokenID, fullKey, nil
-}
-
-// searchNewAPITokenByName 通过分页查询 token 列表，按 name 精确匹配回查 token ID。
-func (s *PlatformService) searchNewAPITokenByName(session Session, name string) (string, error) {
-	for page := 1; page <= 10; page++ {
-		endpoint := session.BaseURL + "/api/token/?p=" + strconv.Itoa(page) + "&page_size=100"
-		response, err := s.httpClient.requestJSON(endpoint, requestOptions{
-			Cookie:      session.Cookie,
-			UserID:      session.UserID,
-			AccessToken: session.AccessToken,
-			TokenType:   session.TokenType,
-		})
-		if err != nil {
-			return "", err
-		}
-		items := dataArray(response.Payload)
-		if len(items) == 0 {
-			break
-		}
-		for _, item := range items {
-			record, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			if safeString(record, "name") == name {
-				id := groupID2(record)
-				if id != "" {
-					return id, nil
-				}
-			}
-		}
-		total, ok := paginationTotal(response.Payload)
-		if ok && page*100 >= total {
-			break
-		}
-	}
-	return "", newRequestError(ErrorInvalidResponse, PlatformNewAPI)
-}
-
-// FetchNewAPITokenKey 调用 /api/token/:id/key 获取完整的 token key。
-func (s *PlatformService) FetchNewAPITokenKey(session Session, tokenID string) (string, error) {
-	response, err := s.httpClient.requestJSON(session.BaseURL+"/api/token/"+tokenID+"/key", requestOptions{
-		Cookie:      session.Cookie,
-		UserID:      session.UserID,
-		AccessToken: session.AccessToken,
-		TokenType:   session.TokenType,
-		Method:      http.MethodPost,
-	})
-	if err != nil {
-		return "", err
-	}
-	data := dataRecord(response.Payload)
-	if key := firstString(data, []string{"key"}); key != nil && *key != "" {
-		return *key, nil
-	}
-	return "", newRequestError(ErrorInvalidResponse, PlatformNewAPI)
-}
-
-// ListNewAPITokens 列出上游 new-api 站点的 token 列表。
-// 返回与 Sub2APIKeyItem 相同的结构，便于前端统一使用。
-func (s *PlatformService) ListNewAPITokens(session Session) ([]Sub2APIKeyItem, error) {
-	if session.Platform != PlatformNewAPI {
-		return nil, newRequestError(ErrorAuth, PlatformNewAPI)
-	}
-	response, err := s.httpClient.requestJSON(session.BaseURL+"/api/token/?p=1&page_size=100", requestOptions{
-		Cookie:      session.Cookie,
-		UserID:      session.UserID,
-		AccessToken: session.AccessToken,
-		TokenType:   session.TokenType,
-	})
-	if err != nil {
-		return nil, err
-	}
-	items := dataArray(response.Payload)
-	tokens := make([]Sub2APIKeyItem, 0, len(items))
-	for _, item := range items {
-		record, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		token := Sub2APIKeyItem{
-			ID:   groupID2(record),
-			Name: safeString(record, "name"),
-		}
-		if k := firstString(record, []string{"key"}); k != nil {
-			token.Key = *k
-		}
-		if s := firstString(record, []string{"status"}); s != nil {
-			token.Status = *s
-		} else if statusNum := firstNumber(record, []string{"status"}); statusNum != nil {
-			token.Status = strconv.FormatInt(int64(*statusNum), 10)
-		}
-		if g := firstString(record, []string{"group"}); g != nil {
-			token.GroupID = *g
-			token.GroupName = *g
-		}
-		tokens = append(tokens, token)
-	}
-	return tokens, nil
-}
-
-// DeleteNewAPIToken 删除上游 new-api 站点的指定 token。
-func (s *PlatformService) DeleteNewAPIToken(session Session, tokenID string) error {
-	if session.Platform != PlatformNewAPI {
-		return newRequestError(ErrorAuth, PlatformNewAPI)
-	}
-	_, err := s.httpClient.requestJSON(session.BaseURL+"/api/token/"+tokenID, requestOptions{
-		Cookie:      session.Cookie,
-		UserID:      session.UserID,
-		AccessToken: session.AccessToken,
-		TokenType:   session.TokenType,
-		Method:      http.MethodDelete,
-	})
-	return err
-}
-
-// CreateNewAPIChannel 在 admin new-api 站点创建 channel，回查 channel ID。
-// new-api 创建 channel 不返回 ID，因此按唯一 name 搜索回查。
-func (s *PlatformService) CreateNewAPIChannel(session Session, name string, baseURL string, key string, channelType int, groupIDs []string) (string, error) {
-	if session.Platform != PlatformNewAPI {
-		return "", newRequestError(ErrorAuth, PlatformNewAPI)
-	}
-
-	groupStr := strings.Join(groupIDs, ",")
-
-	// 步骤 1：创建 channel
-	_, err := s.httpClient.requestJSON(session.BaseURL+"/api/channel/", requestOptions{
-		Cookie:      session.Cookie,
-		UserID:      session.UserID,
-		AccessToken: session.AccessToken,
-		TokenType:   session.TokenType,
-		Method:      http.MethodPost,
-		Body: map[string]any{
-			"mode":                            "single",
-			"multi_key_mode":                  "",
-			"batch_add_set_key_prefix_2_name": false,
-			"channel": map[string]any{
-				"type":            channelType,
-				"key":             key,
-				"name":            name,
-				"base_url":        baseURL,
-				"models":          "",
-				"group":           groupStr,
-				"status":          1,
-				"weight":          0,
-				"priority":        0,
-				"auto_ban":        1,
-				"model_mapping":   "",
-				"tag":             "",
-				"setting":         "",
-				"param_override":  "",
-				"header_override": "",
-			},
-		},
-	})
-	if err != nil {
-		return "", err
-	}
-
-	// 步骤 2：按 name 搜索回查 channel ID
-	channelID, err := s.searchNewAPIChannelByName(session, name)
-	if err != nil {
-		return "", err
-	}
-	return channelID, nil
-}
-
-// searchNewAPIChannelByName 通过分页查询 channel 列表，按 name 精确匹配回查 channel ID。
-func (s *PlatformService) searchNewAPIChannelByName(session Session, name string) (string, error) {
-	for page := 1; page <= 10; page++ {
-		endpoint := session.BaseURL + "/api/channel/?p=" + strconv.Itoa(page) + "&page_size=100"
-		response, err := s.httpClient.requestJSON(endpoint, requestOptions{
-			Cookie:      session.Cookie,
-			UserID:      session.UserID,
-			AccessToken: session.AccessToken,
-			TokenType:   session.TokenType,
-		})
-		if err != nil {
-			return "", err
-		}
-		items := dataArray(response.Payload)
-		if len(items) == 0 {
-			break
-		}
-		for _, item := range items {
-			record, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			if safeString(record, "name") == name {
-				id := groupID2(record)
-				if id != "" {
-					return id, nil
-				}
-			}
-		}
-		total, ok := paginationTotal(response.Payload)
-		if ok && page*100 >= total {
-			break
-		}
-	}
-	return "", newRequestError(ErrorInvalidResponse, PlatformNewAPI)
-}
-
-// DeleteNewAPIChannel 删除 admin new-api 站点的指定 channel。
-func (s *PlatformService) DeleteNewAPIChannel(session Session, channelID string) error {
-	if session.Platform != PlatformNewAPI {
-		return newRequestError(ErrorAuth, PlatformNewAPI)
-	}
-	_, err := s.httpClient.requestJSON(session.BaseURL+"/api/channel/"+channelID, requestOptions{
-		Cookie:      session.Cookie,
-		UserID:      session.UserID,
-		AccessToken: session.AccessToken,
-		TokenType:   session.TokenType,
-		Method:      http.MethodDelete,
-	})
-	return err
-}
-
-// UpdateAdminGroupMultiplier 平台中性地更新 admin 站点指定分组的倍率。
-// sub2api 使用 GET+PUT /api/v1/admin/groups/{id}，new-api 使用 GET+PUT /api/option/ 修改 GroupRatio。
-func (s *PlatformService) UpdateAdminGroupMultiplier(session Session, group AdminGroupInfo, multiplier float64) error {
-	switch session.Platform {
-	case PlatformNewAPI:
-		return s.updateNewAPIGroupRatio(session, group.Name, multiplier)
-	default:
-		return s.updateSub2APIAdminGroupMultiplier(session, group.ID, multiplier)
-	}
-}
-
-// updateSub2APIAdminGroupMultiplier 通过 GET+PUT /api/v1/admin/groups/{id} 更新 sub2api 分组倍率。
-// 先 GET 原始详情，复制必要字段，仅替换 rate_multiplier 后 PUT 回去，避免覆盖其他字段。
-func (s *PlatformService) updateSub2APIAdminGroupMultiplier(session Session, groupID string, multiplier float64) error {
-	if session.Platform != PlatformSub2API || !session.IsAuthenticated() {
-		return newRequestError(ErrorAuth, PlatformSub2API)
-	}
-	authOptions := adminAuthOptions(session)
-
-	// GET 分组详情
-	getURL := session.BaseURL + "/api/v1/admin/groups/" + groupID
-	response, err := s.httpClient.requestJSON(getURL, authOptions)
-	if err != nil {
-		return err
-	}
-	data := dataRecord(response.Payload)
-
-	// 从原始响应中复制必要字段，仅替换 rate_multiplier
-	payload := map[string]any{
-		"rate_multiplier": multiplier,
-	}
-	for _, key := range []string{"name", "description", "platform", "is_exclusive", "status", "subscription_type"} {
-		if v, ok := data[key]; ok {
-			payload[key] = v
-		}
-	}
-
-	// PUT 更新
-	updateOptions := adminAuthOptions(session)
-	updateOptions.Method = http.MethodPut
-	updateOptions.Body = payload
-	_, err = s.httpClient.requestJSON(getURL, updateOptions)
-	return err
-}
-
-// updateNewAPIGroupRatio 通过 GET+PUT /api/option/ 更新 new-api 的 GroupRatio。
-// GroupRatio 是一个 JSON 字符串形式的 map[string]float64，修改指定分组的倍率后整体 PUT 回去。
-// 需要 RootAuth 权限，权限不足时返回错误（调用方应记录并跳过）。
-func (s *PlatformService) updateNewAPIGroupRatio(session Session, groupName string, multiplier float64) error {
-	if !session.IsAuthenticated() {
-		return newRequestError(ErrorAuth, PlatformNewAPI)
-	}
-	cookieOptions := newAPIAuthOptions(session)
-
-	// GET 当前 options
-	response, err := s.httpClient.requestJSON(session.BaseURL+"/api/option/", cookieOptions)
-	if err != nil {
-		return err
-	}
-	data := dataRecord(response.Payload)
-
-	// 找到 GroupRatio 的当前值并解析
-	ratioMap := map[string]float64{}
-	if ratioStr := firstString(data, []string{"GroupRatio"}); ratioStr != nil && *ratioStr != "" {
-		if jsonErr := jsonUnmarshalString(*ratioStr, &ratioMap); jsonErr != nil {
-			log.Printf("[auto-pricing] new-api GroupRatio parse failed base_url=%s err=%v", session.BaseURL, jsonErr)
-			return jsonErr
-		}
-	}
-
-	// 更新目标分组的倍率
-	ratioMap[groupName] = multiplier
-
-	// 序列化为 JSON 字符串
-	ratioBytes, err := jsonMarshal(ratioMap)
-	if err != nil {
-		return err
-	}
-
-	// PUT 更新 GroupRatio，需要 root option 权限（RootAuth）
-	_, err = s.httpClient.requestJSON(session.BaseURL+"/api/option/", requestOptions{
-		Cookie:      session.Cookie,
-		UserID:      session.UserID,
-		AccessToken: session.AccessToken,
-		TokenType:   session.TokenType,
-		Method:      http.MethodPut,
-		Body: map[string]any{
-			"key":   "GroupRatio",
-			"value": string(ratioBytes),
-		},
-	})
-	if err != nil {
-		if reqErr, ok := err.(*RequestError); ok && (reqErr.MessageKey == ErrorAuth || reqErr.MessageKey == ErrorRequest) {
-			return fmt.Errorf("new-api requires root option permission to update GroupRatio: %w", err)
-		}
-		return err
-	}
-	return nil
-}
-
-// UpdateNewAPIChannelWeightStatus 更新 admin new-api 站点指定 channel 的权重和启用状态。
-// 供 connection_health 模块的自动降级/恢复动作使用：降级时 weight=0/status=2（禁用），
-// 恢复时按策略的 recovery_step_percent 逐步调高 weight 并在权重恢复到位后把 status 设回 1。
-// 采用与 updateSub2APIAdminGroupMultiplier 一致的 GET+PUT-merge 手法：先 GET 单个 channel
-// 详情复制原始字段，仅替换 weight/status 后整体 PUT 回去，避免覆盖 key/base_url/group 等字段。
-// 若 GET 失败（接口不存在、权限不足或 channel 已被删除），直接把错误透传给调用方，
-// 调用方应记录为 remote_action=unsupported 并停止后续动作，不做任何猜测性的 PUT 请求。
-func (s *PlatformService) UpdateNewAPIChannelWeightStatus(session Session, channelID string, weight int, status int) error {
-	if session.Platform != PlatformNewAPI {
-		return newRequestError(ErrorAuth, PlatformNewAPI)
-	}
-	cookieOptions := newAPIAuthOptions(session)
-
-	getURL := session.BaseURL + "/api/channel/" + channelID
-	response, err := s.httpClient.requestJSON(getURL, cookieOptions)
-	if err != nil {
-		return err
-	}
-	data := dataRecord(response.Payload)
-	if len(data) == 0 {
-		return newRequestError(ErrorInvalidResponse, PlatformNewAPI)
-	}
-
-	channel := map[string]any{
-		"weight": weight,
-		"status": status,
-	}
-	for _, key := range []string{"id", "type", "key", "name", "base_url", "models", "group", "priority", "auto_ban", "model_mapping", "tag", "setting", "param_override", "header_override"} {
-		if v, ok := data[key]; ok {
-			channel[key] = v
-		}
-	}
-	if _, ok := channel["id"]; !ok {
-		// GET 响应缺少 id 字段时兜底：new-api channel id 是数值型，按数字解析后回填，
-		// 避免把字符串 channelID 直接序列化成 JSON 字符串导致后端 ShouldBindJSON 绑定失败。
-		if idNum, err := strconv.ParseInt(channelID, 10, 64); err == nil {
-			channel["id"] = idNum
-		} else {
-			channel["id"] = channelID
-		}
-	}
-
-	// new-api 的 UpdateChannel 用 ShouldBindJSON(&PatchChannel) 直接绑定请求体，
-	// 字段必须在 JSON 顶层，不能像 CreateNewAPIChannel 那样包一层 "channel"。
-	_, err = s.httpClient.requestJSON(session.BaseURL+"/api/channel/", requestOptions{
-		Cookie:      session.Cookie,
-		UserID:      session.UserID,
-		AccessToken: session.AccessToken,
-		TokenType:   session.TokenType,
-		Method:      http.MethodPut,
-		Body:        channel,
-	})
-	return err
-}
-
-// UpdateAdminTargetPriority 按当前 admin session 平台更新账号/渠道调度优先级。该入口供
-// connection_health 的倍率排序策略使用，平台差异和各自安全的更新语义都封装在 upstream
-// 模块内部，避免健康模块了解上游请求体细节。
-func (s *PlatformService) UpdateAdminTargetPriority(session Session, targetID string, priority int) error {
-	switch session.Platform {
-	case PlatformNewAPI:
-		return s.updateNewAPIChannelPriority(session, targetID, priority)
-	case PlatformSub2API:
-		return s.updateSub2APIAdminAccountPriority(session, targetID, priority)
-	default:
-		return newRequestError(ErrorAuth, session.Platform)
-	}
-}
-
-func (s *PlatformService) updateNewAPIChannelPriority(session Session, channelID string, priority int) error {
-	if session.Platform != PlatformNewAPI || strings.TrimSpace(channelID) == "" {
-		return newRequestError(ErrorAuth, PlatformNewAPI)
-	}
-	response, err := s.httpClient.requestJSON(session.BaseURL+"/api/channel/"+url.PathEscape(channelID), newAPIAuthOptions(session))
-	if err != nil {
-		return err
-	}
-	data := dataRecord(response.Payload)
-	if len(data) == 0 {
-		return newRequestError(ErrorInvalidResponse, PlatformNewAPI)
-	}
-	payload := map[string]any{"priority": priority}
-	for _, key := range []string{
-		"id", "type", "key", "name", "base_url", "models", "group", "status", "weight",
-		"auto_ban", "model_mapping", "tag", "setting", "param_override", "header_override",
-	} {
-		if value, ok := data[key]; ok {
-			payload[key] = value
-		}
-	}
-	if _, ok := payload["id"]; !ok {
-		if idNumber, parseErr := strconv.ParseInt(channelID, 10, 64); parseErr == nil {
-			payload["id"] = idNumber
-		} else {
-			payload["id"] = channelID
-		}
-	}
-	_, err = s.httpClient.requestJSON(session.BaseURL+"/api/channel/", requestOptions{
-		Cookie: session.Cookie, UserID: session.UserID, AccessToken: session.AccessToken, TokenType: session.TokenType,
-		Method: http.MethodPut, Body: payload,
-	})
-	return err
-}
-
-func (s *PlatformService) updateSub2APIAdminAccountPriority(session Session, accountID string, priority int) error {
-	return s.bulkUpdateSub2APIAdminAccount(session, accountID, sub2APIAdminAccountBulkUpdate{
-		Priority: &priority,
-	})
-}
-
-// sub2APIAdminAccountBulkUpdate 对应 Sub2API 的账号批量局部更新请求。指针字段配合
-// omitempty 保证请求体只包含本次明确要修改的字段，不会把详情接口缺失的 rate_multiplier、
-// credentials、group_ids 等字段用零值覆盖。
-type sub2APIAdminAccountBulkUpdate struct {
-	AccountIDs []int64 `json:"account_ids"`
-	Priority   *int    `json:"priority,omitempty"`
-	Status     *string `json:"status,omitempty"`
-}
-
-// bulkUpdateSub2APIAdminAccount 只调用 Sub2API 的字段级批量更新接口。旧版或第三方分支若以
-// 404/405/501 表示没有该能力，则转换为明确的升级错误；其它状态继续保留原始请求错误。
-// 这里禁止回退到整对象 PUT，因为详情缺字段时整对象回写可能把倍率等用户配置覆盖成默认值。
-func (s *PlatformService) bulkUpdateSub2APIAdminAccount(session Session, accountID string, payload sub2APIAdminAccountBulkUpdate) error {
-	if session.Platform != PlatformSub2API || !session.IsAuthenticated() {
-		return newRequestError(ErrorAuth, PlatformSub2API)
-	}
-	parsedAccountID, err := strconv.ParseInt(strings.TrimSpace(accountID), 10, 64)
-	if err != nil || parsedAccountID <= 0 {
-		return newRequestError(ErrorInvalidResponse, PlatformSub2API)
-	}
-	payload.AccountIDs = []int64{parsedAccountID}
-	options := adminAuthOptions(session)
-	options.Method = http.MethodPost
-	options.Body = payload
-	_, err = s.httpClient.requestJSON(session.BaseURL+"/api/v1/admin/accounts/bulk-update", options)
-	if requestErr, ok := err.(*RequestError); ok {
-		switch requestErr.StatusCode {
-		case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
-			// 仅这些明确表示 endpoint/HTTP method 不存在的状态才提示升级；401/403/500
-			// 仍按认证或请求失败处理，避免掩盖权限、网络和上游临时故障。
-			return newRequestErrorWithStatus(ErrorSub2APIBulkUpdateUnsupported, PlatformSub2API, requestErr.StatusCode)
-		}
-	}
-	return err
-}
-
-// UpdateSub2APIAdminAccountStatus 通过字段级批量接口更新 sub2api 转发账号的启用状态
-// （"active"/"inactive"），供 connection_health 模块的自动降级/恢复动作使用。
-func (s *PlatformService) UpdateSub2APIAdminAccountStatus(session Session, accountID string, status string) error {
-	return s.bulkUpdateSub2APIAdminAccount(session, accountID, sub2APIAdminAccountBulkUpdate{
-		Status: &status,
-	})
-}
-
-// sub2APIUserIDKeys/sub2APIUserCreatedAtKeys/sub2APIUserLastUsedAtKeys/sub2APIBalanceHistoryTimeKeys
+// sub2APIUserIDKeys/sub2APIUserCreatedAtKeys/sub2APIUserLastUsedAtKeys
 // 是解析 Sub2API admin 用户资料相关字段时兼容的候选 key 列表（snake_case / camelCase）。
 var (
-	sub2APIUserIDKeys             = []string{"id", "user_id", "userId"}
-	sub2APIUserCreatedAtKeys      = []string{"created_at", "createdAt", "registered_at", "registeredAt"}
-	sub2APIUserLastUsedAtKeys     = []string{"last_used_at", "lastUsedAt"}
-	sub2APIBalanceHistoryTimeKeys = []string{"created_at", "createdAt"}
+	sub2APIUserIDKeys         = []string{"id", "user_id", "userId"}
+	sub2APIUserCreatedAtKeys  = []string{"created_at", "createdAt", "registered_at", "registeredAt"}
+	sub2APIUserLastUsedAtKeys = []string{"last_used_at", "lastUsedAt"}
 )
 
 var sub2APIAdminUsersSortKeys = map[string]struct{}{
@@ -2300,80 +1773,6 @@ var sub2APIAdminUsersSortKeys = map[string]struct{}{
 	"status":       {},
 	"role":         {},
 	"total_tokens": {},
-}
-
-// FetchSub2APIAdminUserBreakdown reads Sub2API's admin dashboard user breakdown
-// endpoint with a narrow query surface. It is intentionally separate from the
-// generic admin users list because this endpoint is usage-period based and the
-// upstream end_date is exclusive.
-func (s *PlatformService) FetchSub2APIAdminUserBreakdown(session Session, query Sub2APIUserBreakdownQuery) (Sub2APIUserBreakdown, error) {
-	if session.Platform != PlatformSub2API || !session.IsAuthenticated() {
-		return Sub2APIUserBreakdown{}, newRequestError(ErrorAuth, PlatformSub2API)
-	}
-	query = normalizeSub2APIUserBreakdownQuery(query)
-	values := url.Values{}
-	values.Set("start_date", query.StartDate)
-	values.Set("end_date", query.EndDate)
-	values.Set("sort_by", query.SortBy)
-	values.Set("limit", strconv.Itoa(query.Limit))
-	values.Set("timezone", query.Timezone)
-	requestURL := session.BaseURL + "/api/v1/admin/dashboard/user-breakdown?" + values.Encode()
-	response, err := s.httpClient.requestJSON(requestURL, adminAuthOptions(session))
-	if err != nil {
-		return Sub2APIUserBreakdown{}, err
-	}
-	return parseSub2APIUserBreakdown(response.Payload, query), nil
-}
-
-func normalizeSub2APIUserBreakdownQuery(query Sub2APIUserBreakdownQuery) Sub2APIUserBreakdownQuery {
-	query.StartDate = strings.TrimSpace(query.StartDate)
-	query.EndDate = strings.TrimSpace(query.EndDate)
-	query.SortBy = strings.TrimSpace(query.SortBy)
-	if query.SortBy != "total_tokens" {
-		query.SortBy = "total_tokens"
-	}
-	if query.Limit < 1 {
-		query.Limit = 50
-	}
-	if query.Limit > 200 {
-		query.Limit = 200
-	}
-	query.Timezone = strings.TrimSpace(query.Timezone)
-	if query.Timezone == "" {
-		query.Timezone = "Asia/Shanghai"
-	}
-	return query
-}
-
-func parseSub2APIUserBreakdown(payload any, fallback Sub2APIUserBreakdownQuery) Sub2APIUserBreakdown {
-	data := dataRecord(payload)
-	usersRaw, _ := data["users"].([]any)
-	if len(usersRaw) == 0 {
-		usersRaw = dataArray(payload)
-	}
-	users := make([]Sub2APIUserBreakdownItem, 0, len(usersRaw))
-	for _, raw := range usersRaw {
-		record := dataRecord(raw)
-		user := Sub2APIUserBreakdownItem{
-			UserID:       firstStringy(record, sub2APIUserIDKeys),
-			Email:        safeString(record, "email"),
-			Requests:     intFromRecord(record, []string{"requests"}, 0),
-			InputTokens:  int64FromRecord(record, []string{"input_tokens", "inputTokens"}),
-			OutputTokens: int64FromRecord(record, []string{"output_tokens", "outputTokens"}),
-			CacheTokens:  int64FromRecord(record, []string{"cache_tokens", "cacheTokens"}),
-			TotalTokens:  int64FromRecord(record, []string{"total_tokens", "totalTokens"}),
-			Cost:         floatFromRecord(record, []string{"cost"}),
-			ActualCost:   floatFromRecord(record, []string{"actual_cost", "actualCost"}),
-		}
-		if user.UserID != "" {
-			users = append(users, user)
-		}
-	}
-	return Sub2APIUserBreakdown{
-		Users:     users,
-		StartDate: stringFromRecord(data, []string{"start_date", "startDate"}, fallback.StartDate),
-		EndDate:   stringFromRecord(data, []string{"end_date", "endDate"}, fallback.EndDate),
-	}
 }
 
 func int64FromRecord(record map[string]any, keys []string) int64 {
@@ -2388,13 +1787,6 @@ func floatFromRecord(record map[string]any, keys []string) float64 {
 		return *number
 	}
 	return 0
-}
-
-func stringFromRecord(record map[string]any, keys []string, fallback string) string {
-	if value := firstString(record, keys); value != nil {
-		return *value
-	}
-	return fallback
 }
 
 // FetchSub2APIAdminUsersPage 透传 Sub2API admin 用户列表。查询参数只允许分页、status/role、search、排序和时区，
@@ -2521,10 +1913,9 @@ func intFromRecordOK(record map[string]any, keys []string) (int, bool) {
 	return 0, false
 }
 
-// FetchSub2APIAdminUser 通过 GET /api/v1/admin/users/:id 查询指定 Sub2API 用户的只读资料，
-// 仅用于工单模块"Sub2API 用户资料"弹窗展示，绝不写入/修改 Sub2API 数据。调用方必须传入
-// 当前 TransitHub workspace 的 admin session（已经过 RequireSession 刷新并校验过 admin 身份），
-// 不能使用 iframe 用户自己的 token 查询别的用户的资料。
+// FetchSub2APIAdminUser 通过 GET /api/v1/admin/users/:id 查询指定 Sub2API 用户的只读资料
+// （群发邮件按用户 ID 解析收件人时使用），绝不写入/修改 Sub2API 数据。调用方必须传入
+// 当前 TransitHub workspace 的 admin session（已经过 RequireSession 刷新并校验过 admin 身份）。
 func (s *PlatformService) FetchSub2APIAdminUser(session Session, userID string) (Sub2APIAdminUser, error) {
 	if session.Platform != PlatformSub2API || !session.IsAuthenticated() {
 		return Sub2APIAdminUser{}, newRequestError(ErrorAuth, PlatformSub2API)
@@ -2539,44 +1930,6 @@ func (s *PlatformService) FetchSub2APIAdminUser(session Session, userID string) 
 		return Sub2APIAdminUser{}, err
 	}
 	return parseSub2APIAdminUser(dataRecord(response.Payload)), nil
-}
-
-// FetchSub2APIAdminUserBalanceHistory 通过 GET /api/v1/admin/users/:id/balance-history 查询
-// 指定 Sub2API 用户的余额/充值历史。page/pageSize 非法时分别回退到 1/20；codeType 为空时不带
-// type 查询参数。
-func (s *PlatformService) FetchSub2APIAdminUserBalanceHistory(session Session, userID string, page int, pageSize int, codeType string) (Sub2APIUserBalanceHistory, error) {
-	if session.Platform != PlatformSub2API || !session.IsAuthenticated() {
-		return Sub2APIUserBalanceHistory{}, newRequestError(ErrorAuth, PlatformSub2API)
-	}
-	trimmedID := strings.TrimSpace(userID)
-	if trimmedID == "" {
-		return Sub2APIUserBalanceHistory{}, newRequestError(ErrorInvalidResponse, PlatformSub2API)
-	}
-	if page < 1 {
-		page = 1
-	}
-	if pageSize < 1 {
-		pageSize = 20
-	}
-	requestURL := session.BaseURL + "/api/v1/admin/users/" + url.PathEscape(trimmedID) +
-		"/balance-history?page=" + strconvInt(int64(page)) + "&page_size=" + strconvInt(int64(pageSize))
-	if trimmedType := strings.TrimSpace(codeType); trimmedType != "" {
-		requestURL += "&type=" + url.QueryEscape(trimmedType)
-	}
-	response, err := s.httpClient.requestJSON(requestURL, adminAuthOptions(session))
-	if err != nil {
-		return Sub2APIUserBalanceHistory{}, err
-	}
-	history := Sub2APIUserBalanceHistory{
-		TotalRecharged: firstNumber(dataRecord(response.Payload), []string{"total_recharged", "totalRecharged"}),
-	}
-	if total, ok := paginationTotal(response.Payload); ok {
-		history.Total = total
-	}
-	for _, item := range dataArray(response.Payload) {
-		history.Items = append(history.Items, parseSub2APIBalanceHistoryItem(item))
-	}
-	return history, nil
 }
 
 // parseSub2APIAdminUser 从 GET /api/v1/admin/users/:id 的响应记录中解析只读字段，兼容
@@ -2605,17 +1958,6 @@ func parseSub2APIAdminUser(value any) Sub2APIAdminUser {
 	}
 	user.CreatedAt = parseFlexibleTime(firstAny(value, sub2APIUserCreatedAtKeys))
 	user.LastUsedAt = parseFlexibleTime(firstAny(value, sub2APIUserLastUsedAtKeys))
+	user.TotalRecharged = firstNumber(value, []string{"total_recharged", "totalRecharged"})
 	return user
-}
-
-// parseSub2APIBalanceHistoryItem 解析余额/充值历史单条记录，兼容 snake_case / camelCase。
-func parseSub2APIBalanceHistoryItem(value any) Sub2APIBalanceHistoryItem {
-	item := Sub2APIBalanceHistoryItem{ID: firstStringy(value, []string{"id"})}
-	item.Type = firstStringy(value, []string{"type", "code_type", "codeType"})
-	item.Amount = firstNumber(value, []string{"amount", "balance", "value"})
-	if note := firstString(value, []string{"notes", "note", "remark"}); note != nil {
-		item.Note = *note
-	}
-	item.CreatedAt = parseFlexibleTime(firstAny(value, sub2APIBalanceHistoryTimeKeys))
-	return item
 }

@@ -23,6 +23,9 @@ type requestOptions struct {
 	AccessToken string
 	TokenType   string
 	AdminAPIKey string
+	// Origin 只用于新版 new-api 的 refresh/logout Cookie 端点：Secure 模式下服务端会校验 Origin，
+	// 这里传入站点自身的 Origin，与浏览器在面板页上发起刷新时一致。
+	Origin string
 }
 
 type jsonResponse struct {
@@ -72,6 +75,9 @@ func (c *HTTPClient) requestJSON(reqURL string, options requestOptions) (jsonRes
 	if options.UserID != "" {
 		req.Header.Set("New-Api-User", options.UserID)
 	}
+	if options.Origin != "" {
+		req.Header.Set("Origin", options.Origin)
+	}
 
 	response, err := c.client.Do(req)
 	if err != nil {
@@ -79,6 +85,9 @@ func (c *HTTPClient) requestJSON(reqURL string, options requestOptions) (jsonRes
 		return jsonResponse{}, newRequestError(ErrorNetwork, "")
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusUnauthorized {
+		return jsonResponse{}, newRequestErrorWithStatus(ErrorAuth, "", response.StatusCode)
+	}
 
 	payload, err := parseJSON(response.Body, reqURL)
 	if err != nil {
@@ -88,9 +97,6 @@ func (c *HTTPClient) requestJSON(reqURL string, options requestOptions) (jsonRes
 		log.Printf("[http-client] 非 2xx 响应 url=%s status=%d", reqURL, response.StatusCode)
 		// 保留原有全局行为（仅 401 归类为 ErrorAuth），但把真实 status code 一并带出，
 		// 供需要区分 403 等细分状态的调用方判断，不改变其它调用方的既有语义。
-		if response.StatusCode == http.StatusUnauthorized {
-			return jsonResponse{}, newRequestErrorWithStatus(ErrorAuth, "", response.StatusCode)
-		}
 		return jsonResponse{}, newRequestErrorWithStatus(ErrorRequest, "", response.StatusCode)
 	}
 	// new-api commonly reports authentication/authorization failures as HTTP 200
